@@ -278,6 +278,42 @@ class Verdict(unittest.TestCase):
                 os.remove(out)
 
 
+class EventsScraperReadsTheRebuiltSiteToo(unittest.TestCase):
+    """events_scraper.py is the repo's default start command (nixpacks.toml),
+    so whichever script a deployment runs must read the same pages."""
+
+    def setUp(self):
+        self.es = test_promotion.load("events_scraper", test_promotion.Recorder())
+        self.es.time.sleep = lambda *_a: None
+
+    def serve(self, html):
+        self.es.get_soup = lambda _url: BeautifulSoup(html, "html.parser")
+
+    def test_event_list_and_bouts(self):
+        self.serve(EVENT_LIST)
+        self.assertEqual(self.es.get_event_urls(upcoming=True),
+                         ["http://www.ufcstats.com/event-details/fa2fca260beeb9c0",
+                          "http://www.ufcstats.com/event-details/6bbb8dc6e128779e"])
+        for html in (NEW_EVENT, OLD_EVENT):
+            self.serve(html)
+            _event, fights = self.es.parse_event("http://www.ufcstats.com/event-details/a1bf037613180253")
+            self.assertEqual(fights, ["http://www.ufcstats.com/fight-details/87d213d3fe0bfe05",
+                                      "http://www.ufcstats.com/fight-details/31241b65fa0fe5a4"])
+        self.serve(PLACEHOLDER_EVENT)
+        self.assertEqual(self.es.parse_event("http://www.ufcstats.com/event-details/nope"), (None, []))
+
+    def test_round_stats_new_and_old_layout(self):
+        for html in (NEW_ROUNDS, OLD_ROUNDS):
+            rounds = self.es.parse_round_stats(BeautifulSoup(html, "html.parser"), 11, 22)
+            self.assertEqual([r["round_number"] for r in rounds], [1, 2])
+            self.assertEqual(rounds[1]["b_ctrl_seconds"], 67)
+
+    def test_a_run_that_read_nothing_does_not_finish_green(self):
+        self.es.get_event_urls = lambda upcoming=False: []
+        with self.assertRaises(SystemExit):
+            self.es.main()
+
+
 class SourceCheckIsReadOnly(unittest.TestCase):
 
     HERE = os.path.dirname(os.path.abspath(__file__))

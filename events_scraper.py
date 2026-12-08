@@ -22,6 +22,7 @@ from supabase import create_client, Client
 from challenge import make_session, get as challenge_get, is_challenge
 from promotion import tables_for, non_ufc_promotion, is_missing_table_error, UFC_TABLES, NON_UFC_TABLES
 from card_sync import retire_dropped_bouts
+from ufcstats_links import canonical_url, fetch_url, row_link
 
 SUPABASE_URL = os.environ.get("SUPABASE_URL")
 SUPABASE_SECRET_KEY = os.environ.get("SUPABASE_SECRET_KEY")
@@ -44,7 +45,7 @@ supabase: Client = create_client(SUPABASE_URL, SUPABASE_SECRET_KEY)
 def get_soup(url):
     time.sleep(RATE_LIMIT_SECONDS)
     try:
-        r = challenge_get(SESSION, url, timeout=30)
+        r = challenge_get(SESSION, fetch_url(url), timeout=30)
         r.raise_for_status()
         if is_challenge(r.text):
             print(f"  ! Still challenged after solve attempts: {url}")
@@ -177,7 +178,7 @@ def get_event_urls(upcoming=False):
     for row in soup.select("tr.b-statistics__table-row"):
         a = row.find("a", class_="b-link")
         if a and a.get("href") and "event-details" in a["href"]:
-            urls.append(a["href"])
+            urls.append(canonical_url(a["href"]))
     return urls
 
 # ---------- Event detail ----------
@@ -188,6 +189,11 @@ def parse_event(url, is_upcoming=False):
 
     name_el = soup.select_one("span.b-content__title-highlight")
     name = name_el.get_text(strip=True) if name_el else None
+    # The rebuilt site answers an unknown event id with HTTP 200 and a page
+    # titled "Untitled event". That is a failed read, not a card.
+    if name == "Untitled event":
+        print(f"  ! Source has no such event (placeholder page): {url}")
+        return None, []
 
     # Date + location from info list
     info = {}
@@ -210,11 +216,11 @@ def parse_event(url, is_upcoming=False):
     }
 
     # Fights on this event
-    fight_rows = soup.select("tr.b-fight-details__table-row[data-link]")
+    # data-link before the December 2026 site rebuild, data-href since.
     fight_urls = []
-    for row in fight_rows:
-        link = row.get("data-link")
-        if link:
+    for row in soup.select("tr.b-fight-details__table-row"):
+        link = row_link(row)
+        if link and "fight-details" in link and link not in fight_urls:
             fight_urls.append(link)
 
     return event, fight_urls
@@ -240,7 +246,7 @@ def parse_fight(url):
     for p in persons:
         a = p.select_one("a.b-fight-details__person-link")
         name = a.get_text(strip=True) if a else None
-        fighter_url = a.get("href") if a else None
+        fighter_url = canonical_url(a.get("href")) if a else None
         status_el = p.select_one("i.b-fight-details__person-status")
         status = status_el.get_text(strip=True) if status_el else None
         fighter_data.append({"name": name, "url": fighter_url, "status": status})
@@ -342,8 +348,9 @@ def parse_round_stats(soup, fighter_a_id, fighter_b_id):
         # data rows are <tr class="b-fight-details__table-row">. Note that the page uses <thead>
         # tags inline as round-section dividers, which is non-standard markup but parseable.
         round_num = 0
-        body = table.select_one("tbody") or table
-        for el in body.find_all(["thead", "tr"], recursive=True):
+        # A "Round N" heading was a <thead> inside the one <tbody>; since the
+        # rebuild it is a <tbody> of its own. Walking the table reads both.
+        for el in table.find_all(["thead", "tbody", "tr"], recursive=True):
             classes = el.get("class") or []
             # Round-header row
             if "b-fight-details__table-row_type_head" in classes:
@@ -522,6 +529,11 @@ def main():
         retire_dropped_bouts(supabase, tables["fights"], event_db_id, fight_urls)
 
     print(f"\n=== Done. {fight_count} fights saved. ===")
+    # The UFC always has cards announced. A run that listed none, or saved no
+    # bout, read nothing: say so instead of finishing green.
+    if not upcoming_urls or fight_count == 0:
+        raise SystemExit(f"Scrape is broken: {len(upcoming_urls)} upcoming events listed, "
+                         f"{fight_count} fights saved")
 
 if __name__ == "__main__":
     main()
