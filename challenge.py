@@ -8,8 +8,10 @@ scraper (events parsed to name=None, event lists came back empty).
 
 The challenge is lightweight and does NOT require a browser:
 
-  1. The page embeds  var nonce="<hex>"  and a difficulty
-     ( target = new Array(D+1).join('0')  →  D leading hex zeros ).
+  1. The page embeds  var nonce="<hex>"  and a difficulty: D leading hex
+     zeros, written either as  target = new Array(D+1).join('0')  (the
+     original form) or as the literal  target="00"  (since the December 2026
+     site rebuild). Both are read; anything else is refused, not guessed.
   2. The client brute-forces an integer n such that
      sha256(nonce + ":" + n) starts with D zeros (D=2 today → ~256 tries).
   3. It POSTs  nonce=<nonce>&n=<n>  to  /__c , the server sets a clearance
@@ -38,6 +40,11 @@ USER_AGENT = "CannonFightLab/1.0 (Personal UFC stats project)"
 
 _NONCE_RE = re.compile(r'nonce\s*=\s*"([0-9a-fA-F]+)"')
 _DIFF_RE = re.compile(r'target\s*=\s*new Array\(\s*(\d+)\s*\+\s*1\s*\)\.join\(')
+# Since the site rebuild (first seen 2026-12-08) the page writes the target out
+# as a literal run of zeros:  target="00"
+_TARGET_RE = re.compile(r'target\s*=\s*"(0+)"')
+# Refuse a difficulty that would spin a runner for hours instead of failing.
+MAX_DIFFICULTY = 6
 
 
 def make_session():
@@ -67,15 +74,26 @@ def _solve(nonce, difficulty):
         n += 1
 
 
+def challenge_difficulty(html):
+    """How many leading hex zeros the page asks for, or None if it does not
+    say in a form we recognise. None means "cannot solve", never "guess"."""
+    m = _TARGET_RE.search(html)
+    if m:
+        return len(m.group(1))
+    m = _DIFF_RE.search(html)
+    if m:
+        return int(m.group(1))
+    return None
+
+
 def solve_challenge(session, html, base=BASE):
     """Parse the challenge out of `html`, solve the PoW, and POST it to /__c so
     the server hands us the clearance cookie. Returns True on success."""
     nonce_m = _NONCE_RE.search(html)
-    diff_m = _DIFF_RE.search(html)
-    if not nonce_m or not diff_m:
+    difficulty = challenge_difficulty(html)
+    if not nonce_m or not difficulty or difficulty > MAX_DIFFICULTY:
         return False
     nonce = nonce_m.group(1)
-    difficulty = int(diff_m.group(1))
     n = _solve(nonce, difficulty)
     r = session.post(
         base + "/__c",
@@ -93,7 +111,10 @@ def get(session, url, timeout=30, max_solves=2):
     r = session.get(url, timeout=timeout)
     solves = 0
     while is_challenge(r.text) and solves < max_solves:
-        if not solve_challenge(session, r.text, base=_origin(url)):
+        # Post to the origin that SERVED the challenge (r.url), not the one we
+        # asked for: http:// now redirects to https://, and a redirected POST
+        # arrives as a GET, which solves nothing.
+        if not solve_challenge(session, r.text, base=_origin(r.url)):
             break
         solves += 1
         r = session.get(url, timeout=timeout)
