@@ -1,7 +1,10 @@
 """
 weekly_refresh.py
 =================
-CFL unified weekly refresh. Runs Mon/Wed/Fri/Sun on Railway cron.
+CFL unified weekly refresh. Runs on a schedule: Railway cron today, GitHub
+Actions (Cage-Metrics/.github/workflows/weekly-refresh.yml) once that is
+switched on. Never both at once: see Cage-Metrics
+research/ops/WEEKLY_SCRAPER_GITHUB_TRANSITION.md.
 
 Replaces the previous separate fighter scraper + events scraper. Does
 EVERYTHING needed to keep the database current, but bounded so each run
@@ -50,6 +53,7 @@ from supabase import create_client, Client
 from challenge import make_session, get as challenge_get
 from promotion import tables_for, non_ufc_promotion, is_missing_table_error, UFC_TABLES, NON_UFC_TABLES
 from card_sync import retire_dropped_bouts
+from ufcstats_links import canonical_url, fetch_url, row_link, CANONICAL_BASE
 
 # Status lines use unicode (→, ✓). On Windows the default console encoding
 # (cp1252) can't encode those and crashes mid-run; force UTF-8 stdout.
@@ -83,10 +87,11 @@ RECENT_FIGHTER_DAYS = int(os.environ.get("RECENT_FIGHTER_DAYS", "14"))
 REPAIR_MAX_FIGHTS = int(os.environ.get("REPAIR_MAX_FIGHTS", "60"))
 FETCH_ATTEMPTS = 3
 
-if not SUPABASE_URL or not SUPABASE_SECRET_KEY:
-    raise SystemExit("Missing SUPABASE_URL or SUPABASE_SECRET_KEY environment variables")
-
-supabase: Client = create_client(SUPABASE_URL, SUPABASE_SECRET_KEY)
+# The client exists only when credentials do. main() refuses to run without
+# them; source_check.py imports this module with none, to reuse the parsers,
+# and then holds no client at all, so it has nothing to write with.
+supabase: Client = (create_client(SUPABASE_URL, SUPABASE_SECRET_KEY)
+                    if SUPABASE_URL and SUPABASE_SECRET_KEY else None)
 
 # Stats for the run summary
 STATS = {
@@ -102,7 +107,15 @@ STATS = {
     "rounds_source_empty": 0,
     "rounds_fetch_failed": 0,
     "errors": 0,
+    # Fetch accounting, so a run can say how much of the source it reached.
+    "pages_fetched": 0,
+    "pages_failed": 0,
+    "upcoming_events_listed": 0,
 }
+
+# Phases that ran to their end. main() compares this with the full list, so a
+# run that stopped part-way cannot report as complete.
+PHASES_DONE = []
 
 
 # =============================================================================
@@ -120,7 +133,7 @@ def get_soup(url):
         # normal rate limit.
         time.sleep(RATE_LIMIT_SECONDS * attempt)
         try:
-            r = challenge_get(SESSION, url, timeout=30)
+            r = challenge_get(SESSION, fetch_url(url), timeout=30)
             # A 404 is an answer, not a transient failure: do not retry it.
             if r.status_code == 404:
                 last = "HTTP 404"
@@ -129,12 +142,17 @@ def get_soup(url):
             if is_challenge(r.text):
                 last = "still challenged after solve attempts"
                 continue
+            STATS["pages_fetched"] += 1
             return BeautifulSoup(r.text, "html.parser")
         except Exception as e:
             last = str(e)
     print(f"  ! Error fetching {url} after {FETCH_ATTEMPTS} attempts: {last}")
     STATS["errors"] += 1
+    STATS["pages_failed"] += 1
     return None
+
+
+# Link handling lives in ufcstats_links.py, shared with events_scraper.py.
 
 
 # =============================================================================
@@ -415,8 +433,15 @@ def parse_fighter(url):
         "ufc_url": url,
     }
 
+# Fields this page parse has never reliably filled (the fighter page carries
+# no weight class, and the date is not in the column the parser reads). Sent
+# as NULL they erased what the roster scraper had stored, on every refresh, for
+# every fighter who had just fought. A value that was read is still written.
+NEVER_ERASE = ("division", "last_fight_date", "nickname")
+
 def upsert_fighter(fighter):
     """Upsert into fighters table. Returns the row id, or None on failure."""
+    fighter = {k: v for k, v in fighter.items() if not (k in NEVER_ERASE and v is None)}
     try:
         res = supabase.table("fighters").upsert(fighter, on_conflict="ufc_url").execute()
         if res.data:
@@ -471,7 +496,7 @@ def get_event_urls(upcoming=False):
     for row in soup.select("tr.b-statistics__table-row"):
         a = row.find("a", class_="b-link")
         if a and a.get("href") and "event-details" in a["href"]:
-            urls.append(a["href"])
+            urls.append(canonical_url(a["href"]))
     return urls
 
 def parse_event(url, is_upcoming=False):
@@ -480,6 +505,12 @@ def parse_event(url, is_upcoming=False):
         return None, []
     name_el = soup.select_one("span.b-content__title-highlight")
     name = name_el.get_text(strip=True) if name_el else None
+    # The rebuilt site answers an unknown event id with HTTP 200 and a page
+    # titled "Untitled event". That is a failed read, not a card.
+    if name == "Untitled event":
+        print(f"  ! Source has no such event (placeholder page): {url}")
+        STATS["errors"] += 1
+        return None, []
 
     info = {}
     for li in soup.select("li.b-list__box-list-item"):
@@ -497,8 +528,11 @@ def parse_event(url, is_upcoming=False):
         "is_upcoming": is_upcoming,
         "ufc_url": url,
     }
-    fight_rows = soup.select("tr.b-fight-details__table-row[data-link]")
-    fight_urls = [r.get("data-link") for r in fight_rows if r.get("data-link")]
+    fight_urls = []
+    for r in soup.select("tr.b-fight-details__table-row"):
+        link = row_link(r)
+        if link and "fight-details" in link and link not in fight_urls:
+            fight_urls.append(link)
     return event, fight_urls
 
 def get_or_lazy_fetch_fighter_id(url, name):
@@ -523,7 +557,7 @@ def parse_fight(url):
     for p in persons:
         a = p.select_one("a.b-fight-details__person-link")
         name = a.get_text(strip=True) if a else None
-        f_url = a.get("href") if a else None
+        f_url = canonical_url(a.get("href")) if a else None
         status_el = p.select_one("i.b-fight-details__person-status")
         status = status_el.get_text(strip=True) if status_el else None
         fighter_data.append({"name": name, "url": f_url, "status": status})
@@ -584,7 +618,10 @@ def parse_fight(url):
     return fight, rounds_data
 
 def parse_round_stats(soup, fighter_a_id, fighter_b_id):
-    """Same as events_scraper.py — kept verbatim."""
+    """Per-round tables. Unchanged from events_scraper.py except for how a
+    "Round N" heading is found: it used to be a <thead> inside the one
+    <tbody>, and since the December 2026 rebuild it is a <tbody> of its own
+    beside the data. Walking the whole table reads both layouts."""
     rounds = {}
     per_round_tables = soup.select("table.js-fight-table")
     for table in per_round_tables:
@@ -599,8 +636,7 @@ def parse_round_stats(soup, fighter_a_id, fighter_b_id):
         else:
             continue
         round_num = 0
-        body = table.select_one("tbody") or table
-        for el in body.find_all(["thead", "tr"], recursive=True):
+        for el in table.find_all(["thead", "tbody", "tr"], recursive=True):
             classes = el.get("class") or []
             if "b-fight-details__table-row_type_head" in classes:
                 m = re.search(r"Round\s*(\d+)", el.get_text(strip=True))
@@ -736,6 +772,7 @@ def phase_1_upcoming_events():
     fight list. Late-replacement fighters get caught here via lazy_fetch."""
     print("\n[PHASE 1] Refreshing upcoming events...")
     upcoming_urls = get_event_urls(upcoming=True)
+    STATS["upcoming_events_listed"] = len(upcoming_urls)
     print(f"  Found {len(upcoming_urls)} upcoming events")
     for ev_idx, event_url in enumerate(upcoming_urls, 1):
         print(f"\n  [{ev_idx}/{len(upcoming_urls)}] {event_url}")
@@ -846,7 +883,7 @@ def phase_3_resolve_null_fighters():
         update = {}
         for idx, p in enumerate(persons[:2]):
             a = p.select_one("a.b-fight-details__person-link")
-            f_url = a.get("href") if a else None
+            f_url = canonical_url(a.get("href")) if a else None
             f_name = a.get_text(strip=True) if a else None
             current_key = "fighter_a_id" if idx == 0 else "fighter_b_id"
             if row.get(current_key) is None:
@@ -982,26 +1019,98 @@ def phase_5_repair_missing_rounds():
         print(f"  fight {f['id']}: {outcome.upper()} {f['ufc_url']}")
 
 
+PHASES = [
+    ("upcoming_events", lambda: phase_1_upcoming_events()),
+    ("recent_completed_events", lambda: phase_2_recent_completed_events()),
+    ("resolve_null_fighters", lambda: phase_3_resolve_null_fighters()),
+    ("refresh_recent_fighters", lambda: phase_4_refresh_recent_fighters()),
+    ("repair_missing_rounds", lambda: phase_5_repair_missing_rounds()),
+]
+
+
+def run_verdict(stats, phases_done, phase_names, crashed=None):
+    """Why this run may not report success: a list of plain reasons, empty
+    when it may. Pure, so the rules are tested without a network or database.
+
+    A run is a failure when it could not look (nothing scraped), when it did
+    not finish, or when anything it tried went wrong. Work already written
+    stays written; the exit code only says whether a person should look."""
+    reasons = []
+    if crashed:
+        reasons.append(f"stopped by an unhandled error: {crashed}")
+    missing = [p for p in phase_names if p not in phases_done]
+    if missing:
+        reasons.append("did not finish; phases not completed: " + ", ".join(missing))
+    if stats.get("upcoming_events_listed", 0) == 0:
+        reasons.append("the upcoming-events list came back empty (the UFC always has cards announced)")
+    if stats.get("events_seen", 0) == 0:
+        reasons.append("no event page could be read in any phase")
+    elif stats.get("fights_upserted", 0) == 0:
+        reasons.append("events were read but not one bout was written")
+    if stats.get("errors", 0) > 0:
+        reasons.append(f"{stats['errors']} error(s) during the run "
+                       f"({stats.get('pages_failed', 0)} page(s) could not be fetched)")
+    if stats.get("rounds_fetch_failed", 0) > 0:
+        reasons.append(f"{stats['rounds_fetch_failed']} round-stat repair(s) failed")
+    return reasons
+
+
+def write_report(stats, phases_done, reasons, elapsed_min):
+    """Counts for people (GitHub step summary) and for machines (JSON)."""
+    import json
+    report = {
+        "ok": not reasons,
+        "reasons": reasons,
+        "phases_completed": list(phases_done),
+        "runtime_minutes": round(elapsed_min, 1),
+        "stats": dict(stats),
+    }
+    out = os.environ.get("REFRESH_JSON_OUT")
+    if out:
+        with open(out, "w", encoding="utf-8") as fh:
+            json.dump(report, fh, indent=2)
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        lines = ["## Weekly refresh: " + ("completed" if not reasons else "FAILED"), ""]
+        lines += [f"- **{r}**" for r in reasons]
+        lines += ["", "| count | value |", "|---|---|"]
+        lines += [f"| {k.replace('_', ' ')} | {v} |" for k, v in stats.items()]
+        lines += [f"| phases completed | {len(phases_done)} of {len(PHASES)} |",
+                  f"| runtime (minutes) | {elapsed_min:.1f} |", ""]
+        with open(summary, "a", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + "\n")
+    return report
+
+
 def main():
+    if supabase is None:
+        raise SystemExit("Missing SUPABASE_URL or SUPABASE_SECRET_KEY environment variables")
     print("=" * 64)
     print("CFL Weekly Refresh")
     print(f"Started at {datetime.now().isoformat()}")
     print("=" * 64)
     started = time.time()
 
-    _load_fighter_cache()
-    phase_1_upcoming_events()
-    phase_2_recent_completed_events()
-    phase_3_resolve_null_fighters()
-    phase_4_refresh_recent_fighters()
-    phase_5_repair_missing_rounds()
+    crashed = None
+    try:
+        _load_fighter_cache()
+        for name, phase in PHASES:
+            phase()
+            PHASES_DONE.append(name)
+    except Exception as e:  # report what was done before failing, never swallow
+        import traceback
+        traceback.print_exc()
+        crashed = f"{type(e).__name__}: {e}"
 
     elapsed_min = (time.time() - started) / 60
     print()
     print("=" * 64)
-    print("DONE")
+    print("DONE" if not crashed else "STOPPED EARLY")
     print("=" * 64)
     print(f"  Runtime:                  {elapsed_min:.1f} minutes")
+    print(f"  Phases completed:         {len(PHASES_DONE)} of {len(PHASES)}")
+    print(f"  Pages fetched / failed:   {STATS['pages_fetched']} / {STATS['pages_failed']}")
+    print(f"  Upcoming events listed:   {STATS['upcoming_events_listed']}")
     print(f"  Events seen:              {STATS['events_seen']}")
     print(f"  Events upserted:          {STATS['events_upserted']}")
     print(f"  Fights upserted:          {STATS['fights_upserted']}")
@@ -1016,12 +1125,15 @@ def main():
     print(f"  Errors:                   {STATS['errors']}")
     print("=" * 64)
 
-    # The UFC always has announced upcoming cards, so a run that saw zero
-    # events means the scrape is broken (challenge regression, markup change,
-    # block) — exit non-zero so Railway shows the run as failed instead of
-    # letting the schedule quietly go stale.
-    if STATS["events_seen"] == 0:
-        raise SystemExit("Saw 0 events across all phases — scrape is broken, refusing to exit green")
+    # A green run has to mean the database is current. This used to exit
+    # non-zero only when it saw zero events, so a run that failed to read the
+    # upcoming list, or half its pages, still reported success.
+    reasons = run_verdict(STATS, PHASES_DONE, [n for n, _ in PHASES], crashed)
+    write_report(STATS, PHASES_DONE, reasons, elapsed_min)
+    if reasons:
+        for r in reasons:
+            print(f"FAILED: {r}")
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,30 @@
+name: Tests
+
+# Runs the scraper's unit tests. No network, no database, no secret: the
+# Supabase client is replaced with a recorder before the scrapers are imported,
+# and the two variables below only satisfy the import-time check.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      SUPABASE_URL: http://test.invalid
+      SUPABASE_SECRET_KEY: not-a-key
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - run: pip install -q -r requirements.txt
+      - run: python -m unittest -v test_promotion test_rounds test_card_sync test_site_rebuild
